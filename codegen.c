@@ -2286,8 +2286,9 @@ static void emitd_initializer(Initializer *init) {
           emitf("%s", get_float_lit(expr->ty->kind, eval_double(expr)));
           return;
         }
+
         int64_t val = eval2(expr, NULL);
-        if (expr->ty->kind == TY_PTR) {
+        if (init->ty->kind == TY_PTR) {
           if (!val)
             emitf("null");
           else
