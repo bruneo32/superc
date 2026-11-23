@@ -51,6 +51,13 @@ int align_down(int n, int align) {
   return align_to(n - align + 1, align);
 }
 
+LLVM *llvm_align_to(LLVM *n, LLVM *align) {
+  n = gen_add(n->ty, n, align);
+  n = gen_sub(n->ty, n, gen_inum(n->ty, 1));
+  n = gen_div(n->ty, n, align);
+  return gen_mul(n->ty, n, align);
+}
+
 uint64_t wrap_bits(Type *ty, uint64_t v) {
   uint64_t w;
   switch (ty->kind) {
@@ -76,13 +83,6 @@ uint64_t wrap_bits(Type *ty, uint64_t v) {
   if (!ty->is_unsigned && (u >> (w - 1)) & 1)
     u |= ~mask;
   return u;
-}
-
-LLVM *llvm_align_to(LLVM *n, LLVM *align) {
-  n = gen_add(n->ty, n, align);
-  n = gen_sub(n->ty, n, gen_inum(n->ty, 1));
-  n = gen_div(n->ty, n, gen_mul(align->ty, align, align));
-  return n;
 }
 
 static bool is_llvm_ident_ok(const char *name) {
@@ -133,7 +133,7 @@ const char *get_symbol(Obj *var) {
 }
 
 static inline bool ty_is_pointer(Type *ty) {
-  return ty->kind == TY_PTR || ty->kind == TY_ARRAY;
+  return ty->kind == TY_PTR || ty->kind == TY_ARRAY || ty->kind == TY_VLA;
 }
 
 enum { I1, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, F80 };
@@ -506,6 +506,7 @@ static LLVM *gen_addr(Node *node) {
     gen_expr(node->lhs); // discard value, keep side effects
     return gen_addr(node->rhs);
   case ND_VAR:
+  case ND_VLA_PTR:
     return gen_addr_var(node->ty, node->var);
   case ND_MEMBER:
     LLVM *base     = gen_cast(pointer_to(node->lhs->ty), ty_ssize, gen_addr(node->lhs));
@@ -668,8 +669,8 @@ static LLVM *gen_cast(Type *from, Type *to, LLVM *ref) {
 
   LLVM *llvm = calloc(1, sizeof(LLVM));
 
-  bool from_is_ptr = from->kind == TY_PTR || from->kind == TY_ARRAY;
-  bool to_is_ptr   = to->kind   == TY_PTR || to->kind   == TY_ARRAY;
+  bool from_is_ptr = ty_is_pointer(from);
+  bool to_is_ptr   = ty_is_pointer(to);
 
   if (from_is_ptr && to_is_ptr) {
     // cast ptr to ptr
@@ -1075,11 +1076,19 @@ static LLVM *gen_expr(Node *node) {
       return gen_addr(node);
     case ND_CAST:
       return gen_cast(node->lhs->ty, node->ty, gen_expr(node->lhs));
-    case ND_DEREF:
     case ND_VAR:
+    case ND_DEREF:
     case ND_MEMBER: {
       if (node->ty->kind == TY_ARRAY)
         return gen_addr(node);
+
+      if (node->ty->kind == TY_VLA) {
+        if (node->kind == ND_VAR)
+          return gen_load(node->ty, gen_addr(node));
+        /* For ND_DEREF/ND_MEMBER, the address of the VLA region IS its value */
+        return gen_cast(pointer_to(node->ty), node->ty, gen_addr(node));
+      }
+
       return gen_load(node->ty, gen_addr(node));
     }
     case ND_ASSIGN: {

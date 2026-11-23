@@ -615,11 +615,11 @@ const char *llvm_type(Type *ty) {
   // Arrays become [n x element_ty]
   case TY_ARRAY:
     return format("[%d x %s]", ty->array_len, llvm_type(ty->base));
+  case TY_VLA:
   case TY_PTR:
-    return format("%s*",
-        ty->base->kind != TY_VOID
-        ? llvm_type(ty->base)
-        : "i8"); // void* is i8*
+    return format("%s*", (ty->base->kind != TY_VOID)
+      ? llvm_type(ty->base)
+      : "i8"); // void* is i8*
   case TY_STRUCT: {
     assert(ty->tagname);
     char *tagname = strndup(ty->tagname->loc, ty->tagname->len);
