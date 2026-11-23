@@ -2278,82 +2278,116 @@ static void emitd_initializer(Initializer *init) {
   } break;
 
   default:
-    switch (init->expr->kind)
-    {
-    case ND_NUM: {
-      if (is_flonum(init->ty)) {
-        emitf("%s", get_float_lit(init->ty->kind, eval_double(init->expr)));
-        return;
-      }
-      int64_t val = eval2(init->expr, NULL);
-      if (init->ty->kind == TY_PTR) {
-        if (val == 0)
-          emitf("null");
+    Node *expr = init->expr;
+    lbl_new_expr_init:
+    switch (expr->kind) {
+      case ND_NUM: {
+        if (is_flonum(expr->ty)) {
+          emitf("%s", get_float_lit(expr->ty->kind, eval_double(expr)));
+          return;
+        }
+        int64_t val = eval2(expr, NULL);
+        if (expr->ty->kind == TY_PTR) {
+          if (!val)
+            emitf("null");
+          else
+            emitf("inttoptr (i64 %ld to %s)", val, llvm_type(expr->ty));
+          return;
+        }
+        emitf("%ld", val);
+      } break;
+
+      case ND_CAST: {
+        if (expr->ty->kind == TY_PTR) {
+          if (expr->lhs->kind == ND_ADDR)
+            expr->lhs = expr->lhs->lhs;
+
+          if (expr->lhs->kind == ND_VAR) {
+            Obj *rel = expr->lhs->var;
+            emitf("bitcast (%s* @%s to %s)", llvm_type(rel->ty),
+                  get_symbol(rel), llvm_type(expr->ty));
+            return;
+          }
+
+          int64_t val = eval2(expr, NULL);
+          if (!val)
+            emitf("null");
+          else
+            emitf("inttoptr (i64 %ld to %s)", val, llvm_type(expr->ty));
+          return;
+        }
+
+        if (is_flonum(expr->ty))
+          emitf("%s", get_float_lit(expr->ty->kind, eval_double(expr)));
         else
-          emitf("inttoptr (i64 %ld to %s)", val, llvm_type(init->ty));
-        return;
-      }
-      emitf("%ld", val);
-    } break;
+          emitf("%ld", eval2(expr, NULL));
+      } break;
 
-    case ND_CAST:
-    case ND_ADDR: {
-      Obj *rel = init->expr->lhs->var;
-      emitf("bitcast (%s* @%s to %s)",
-            llvm_type(init->expr->lhs->ty),
-            get_symbol(rel),
-            llvm_type(init->ty));
-    } break;
+      case ND_ADDR: {
+        Obj *rel = expr->lhs->var;
+        emitf("bitcast (%s* @%s to %s)",
+              llvm_type(expr->lhs->ty),
+              get_symbol(rel),
+              llvm_type(init->ty));
+      } break;
 
-    case ND_LABEL_VAL: {
-      emitf("blockaddress(@%s, %%%ld)",
-        get_symbol(init->expr->var),
-        init->expr->label->ssa);
-    } break;
+      case ND_LABEL_VAL: {
+        emitf("blockaddress(@%s, %%%ld)",
+          get_symbol(expr->var),
+          expr->label->ssa);
+      } break;
 
-    case ND_VAR: {
-      bool is_arr = init->expr->ty->kind == TY_ARRAY;
-      uint64_t offset = 0;
-      const char *llty = llvm_type(init->expr->ty);
-      emitf("getelementptr %s(%s, %s* ", is_arr ? "inbounds " : "", llty, llty);
-      emitf("@%s", get_symbol(init->expr->var));
-      if (is_arr) emitf(", %s 0", llvmty_usize);
-      emitf(", %s %ld)", llvmty_usize, offset);
-    } break;
+      case ND_VAR: {
+        bool is_arr = expr->ty->kind == TY_ARRAY;
+        uint64_t offset = 0;
+        const char *llty = llvm_type(expr->ty);
+        emitf("getelementptr %s(%s, %s* ", is_arr ? "inbounds " : "", llty, llty);
+        emitf("@%s", get_symbol(expr->var));
+        if (is_arr) emitf(", %s 0", llvmty_usize);
+        emitf(", %s %ld)", llvmty_usize, offset);
+      } break;
 
-    case ND_DEREF: {
-      uint64_t offset = 0;
+      case ND_DEREF: {
+        uint64_t offset = 0;
 
-      bool do_bitcast = init->ty->kind != TY_PTR || init->ty->base->kind != TY_CHAR;
+        bool do_bitcast = expr->ty->kind != TY_PTR || expr->ty->base->kind != TY_CHAR;
+        if (do_bitcast)
+          emitf("bitcast (i8* ");
 
-      if (do_bitcast)
-        emitf("bitcast (i8* ");
+        emitf("getelementptr (i8, i8* ");
 
-      emitf("getelementptr (i8, i8* ");
+        if (expr->lhs->kind == ND_ADD) {
+          Node *nd_add = expr->lhs;
+          offset = eval2(nd_add->rhs, NULL);
 
-      if (init->expr->lhs->kind == ND_ADD) {
-        Node *nd_add = init->expr->lhs;
-        offset = eval2(nd_add->rhs, NULL);
+          Type* type_to = pointer_to(ty_char);
 
-        Type* type_to = pointer_to(ty_char);
+          Initializer *ninit = calloc(1, sizeof(Initializer));
+          ninit->expr = get_const_expr_di(nd_add->lhs, type_to);
+          ninit->ty = ninit->expr->ty;
 
-        Initializer *ninit = calloc(1, sizeof(Initializer));
-        ninit->expr = get_const_expr_di(nd_add->lhs, type_to);
-        ninit->ty = ninit->expr->ty;
+          emitd_initializer(ninit);
+          free(ninit);
+          free(type_to);
+        }
 
-        emitd_initializer(ninit);
-        free(ninit);
-        free(type_to);
-      }
+        emitf(", %s %ld)", llvmty_usize, offset);
 
-      emitf(", %s %ld)", llvmty_usize, offset);
+        if (do_bitcast)
+          emitf(" to %s)", llvm_type(expr->ty));
+      } break;
 
-      if (do_bitcast)
-        emitf(" to %s)", llvm_type(init->ty));
-    } break;
+      case ND_COND: {
+        // TODO: Enforce it is constexpr at compile time
+        if (is_flonum(expr->ty))
+          expr = eval_double(expr->cond) ? expr->then : expr->els;
+        else
+          expr = eval2(expr->cond, NULL) ? expr->then : expr->els;
+        goto lbl_new_expr_init;
+      } break;
 
-    default:
-      error_tok(init->tok, "Unsupported yet");
+      default:
+        error_tok(expr->tok, "Unsupported yet");
     }
   }
 
