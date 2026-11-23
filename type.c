@@ -606,6 +606,7 @@ const char *llvm_type(Type *ty) {
   case TY_VOID:
   case TY_CHAR:    return "i8";
   case TY_SHORT:   return "i16";
+  case TY_ENUM:    // TODO: Custom enum types. E.G.: enum et : long { ... }
   case TY_INT:     return "i32";
   case TY_LONG:    return "i64";
   case TY_FLOAT:   return "float";
