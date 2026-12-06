@@ -41,6 +41,151 @@ void store_union_struct_decl(Type *ty) {
     hashmap_put2(&mp_unions_structs, ty->tagname->loc, ty->tagname->len, ty);
 }
 
+static Member *bitfield_first(Type *owner, Member *target) {
+  Member *first = target;
+  for (Member *m = owner->members; m != target; m = m->next) {
+    if (!m->is_bitfield || !m->bit_width || m->offset != target->offset)
+      first = target;
+    else if (first == target)
+      first = m;
+  }
+  return first;
+}
+
+static Member *bitfield_last(Member *first) {
+  while (first->next && first->next->is_bitfield && first->next->bit_width &&
+         first->next->offset == first->offset)
+    first = first->next;
+  return first;
+}
+
+static uint64_t bitfield_storage_bytes(Type *owner, Member *mem) {
+  if (owner->kind == TY_UNION) {
+    uint64_t n = mem->ty->size;
+    return n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
+  }
+
+  Member *first = bitfield_first(owner, mem);
+  Member *last = bitfield_last(first);
+  uint64_t bits = 0;
+  for (Member *m = first;; m = m->next) {
+    uint64_t end = m->bit_offset - first->bit_offset + m->bit_width;
+    if (end > bits)
+      bits = end;
+    if (m == last)
+      break;
+  }
+
+  uint64_t bytes = (bits + 7) / 8;
+  return bytes <= 1 ? 1 :
+         bytes <= 2 ? 2 :
+         bytes <= 4 ? 4 :
+         bytes <= 8 ? 8 :
+         bytes;
+}
+
+inline static uint64_t llvm_member_size(Type *owner, Member *mem) {
+  return mem->is_bitfield ? bitfield_storage_bytes(owner, mem) : mem->ty->size;
+}
+
+static Type *member_storage_type(Type *owner, Member *mem) {
+  if (!mem->is_bitfield)
+    return mem->ty;
+
+  uint64_t n = bitfield_storage_bytes(owner, mem);
+  assert(n <= 8); // bit-field storage wider than 64 bits is unsupported
+
+  Type *ty = copy_type(n == 1 ? ty_char :
+                       n == 2 ? ty_short :
+                       n == 4 ? ty_int :
+                      ty_long);
+  ty->is_unsigned = true;
+  ty->align = 1;
+  return ty;
+}
+
+inline static uint64_t align_member_offset(uint64_t offset, int align) {
+  return align > 1 ? (offset + align - 1) / align * align : offset;
+}
+
+static int llvm_member_alignment(Type *owner, Member *mem) {
+  if (owner->is_packed)
+    return 1;
+  if (!mem->is_bitfield)
+    return mem->ty->align;
+
+  uint64_t n = bitfield_storage_bytes(owner, mem);
+  switch (n) {
+    case 1:
+      return ty_char->align;
+    case 2:
+      return ty_short->align;
+    case 4:
+      return ty_int->align;
+    case 8:
+      return ty_long->align;
+    default:
+      return 1;
+  }
+}
+
+inline static uint64_t llvm_member_base(Type *owner, Member *mem, uint64_t offset) {
+  if (mem->pad > 0)
+    offset += mem->pad;
+  return align_member_offset(offset, llvm_member_alignment(owner, mem));
+}
+
+static int64_t llvm_member_offset(Type *owner, Member *target) {
+  if (owner->kind == TY_UNION)
+    return target->offset;
+
+  uint64_t offset = 0;
+  for (Member *mem = owner->members; mem;) {
+    if (mem->is_bitfield && !mem->bit_width) {
+      mem = mem->next;
+      continue;
+    }
+
+    offset = llvm_member_base(owner, mem, offset);
+
+    if (!mem->is_bitfield) {
+      if (mem == target)
+        return offset;
+      offset += mem->ty->size;
+      mem = mem->next;
+      continue;
+    }
+
+    Member *last = bitfield_last(mem);
+    for (Member *m = mem; m != last->next; m = m->next)
+      if (m == target)
+        return offset;
+
+    offset += llvm_member_size(owner, mem);
+    mem = last->next;
+  }
+
+  assert(0); // member not found in containing struct
+  return 0;
+}
+
+static int bitfield_bit_offset(Type *owner, Member *mem) {
+  if (owner->kind == TY_UNION)
+    return mem->bit_offset;
+
+  int offset = mem->bit_offset - bitfield_first(owner, mem)->bit_offset;
+  assert(offset >= 0); // invalid bit-field offset
+  assert((uint64_t)offset + mem->bit_width <=
+         bitfield_storage_bytes(owner, mem) * 8);
+  return offset;
+}
+
+inline static uint64_t bitfield_mask(Member *mem) {
+  return (mem->bit_width >= 64)
+          ? UINT64_MAX
+          : (UINT64_C(1) << mem->bit_width) - 1;
+}
+
 // Round up `n` to the nearest multiple of `align`. For instance,
 // align_to(5, 8) returns 8 and align_to(11, 8) returns 16.
 int align_to(int n, int align) {
@@ -508,11 +653,14 @@ static LLVM *gen_addr(Node *node) {
   case ND_VAR:
   case ND_VLA_PTR:
     return gen_addr_var(node->ty, node->var);
-  case ND_MEMBER:
-    LLVM *base     = gen_cast(pointer_to(node->lhs->ty), ty_ssize, gen_addr(node->lhs));
-    LLVM *m_offset = gen_inum(ty_ssize, node->member->offset);
-    LLVM *m_addr   = gen_add(ty_ssize, base, m_offset);
-    return gen_cast(ty_ssize, pointer_to(node->member->ty), m_addr);
+  case ND_MEMBER: {
+    Type *mem_ty = member_storage_type(node->lhs->ty, node->member);
+    int64_t offset = llvm_member_offset(node->lhs->ty, node->member);
+    LLVM *base = gen_cast(pointer_to(node->lhs->ty), ty_ssize, gen_addr(node->lhs));
+    LLVM *m_offset = gen_inum(ty_ssize, offset);
+    LLVM *m_addr = gen_add(ty_ssize, base, m_offset);
+    return gen_cast(ty_ssize, pointer_to(mem_ty), m_addr);
+  }
   case ND_LABEL_VAL:
     return gen_blockaddress(node->ty, node->label, node->var);
   case ND_ASSIGN:
@@ -1031,6 +1179,60 @@ static LLVM *gen_shr(Type *ty, LLVM *lhs, LLVM *rhs) {
   return llvm;
 }
 
+static LLVM *gen_bitfield_value(Type *owner, Member *mem, Type *storage_ty, LLVM *raw) {
+  int offset = bitfield_bit_offset(owner, mem);
+  if (offset)
+    raw = gen_shr(storage_ty, raw, gen_inum(storage_ty, offset));
+  raw = gen_bitand(storage_ty, raw, gen_inum(storage_ty, bitfield_mask(mem)));
+
+  if (mem->ty->is_unsigned)
+    return gen_cast(storage_ty, mem->ty, raw);
+
+  Type *signed_ty = copy_type(storage_ty);
+  signed_ty->is_unsigned = false;
+  raw = gen_cast(storage_ty, signed_ty, raw);
+
+  int shift = storage_ty->size * 8 - mem->bit_width;
+  if (shift) {
+    LLVM *n = gen_inum(signed_ty, shift);
+    raw = gen_shr(signed_ty, gen_shl(signed_ty, raw, n), n);
+  }
+
+  return gen_cast(signed_ty, mem->ty, raw);
+}
+
+static LLVM *gen_bitfield_load(Node *node) {
+  Member *mem = node->member;
+  Type *owner = node->lhs->ty;
+  Type *storage_ty = member_storage_type(owner, mem);
+  return gen_bitfield_value(owner, mem, storage_ty,
+                            gen_load(storage_ty, gen_addr(node)));
+}
+
+static LLVM *gen_bitfield_store(Node *node) {
+  Member *mem = node->lhs->member;
+  Type *owner = node->lhs->lhs->ty;
+  Type *storage_ty = member_storage_type(owner, mem);
+
+  int offset = bitfield_bit_offset(owner, mem);
+  uint64_t mask = bitfield_mask(mem);
+  uint64_t field_mask = mask << offset;
+
+  LLVM *ptr = gen_addr(node->lhs);
+  LLVM *value = gen_cast(node->rhs->ty, node->ty, gen_expr(node->rhs));
+  LLVM *old = gen_load(storage_ty, ptr);
+
+  old = gen_bitand(storage_ty, old, gen_inum(storage_ty, (int64_t)~field_mask));
+  value = gen_cast(node->ty, storage_ty, value);
+  value = gen_bitand(storage_ty, value, gen_inum(storage_ty, (int64_t)mask));
+  if (offset)
+    value = gen_shl(storage_ty, value, gen_inum(storage_ty, offset));
+
+  LLVM *result = gen_bitor(storage_ty, old, value);
+  gen_store(storage_ty, result, ptr);
+  return gen_bitfield_value(owner, mem, storage_ty, result);
+}
+
 static LLVM *gen_funcall(Node *fn, ListLLVM *args) {
   /* Don't emit if unreachable */
   if (!_is_reachable_code)
@@ -1079,6 +1281,9 @@ static LLVM *gen_expr(Node *node) {
     case ND_VAR:
     case ND_DEREF:
     case ND_MEMBER: {
+      if (node->kind == ND_MEMBER && node->member->is_bitfield)
+        return gen_bitfield_load(node);
+
       if (node->ty->kind == TY_ARRAY)
         return gen_addr(node);
 
@@ -1092,6 +1297,9 @@ static LLVM *gen_expr(Node *node) {
       return gen_load(node->ty, gen_addr(node));
     }
     case ND_ASSIGN: {
+      if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield)
+        return gen_bitfield_store(node);
+
       LLVM *ptr = gen_addr(node->lhs);
       LLVM *rhs = gen_expr(node->rhs);
       if (rhs->func_ty && rhs->func_ty->sret_ty) {
@@ -2208,17 +2416,21 @@ static void emitd_initializer(Initializer *init) {
   case TY_STRUCT: {
     emitc('{');
     bool first = true;
+    uint64_t emitted_bytes = 0;
+
     for (Member *mem = init->ty->members; mem;) {
       if (mem->is_bitfield && mem->bit_width == 0) {
         mem = mem->next;
         continue;
       }
 
-      if (mem->pad) {
+      uint64_t offset = llvm_member_base(init->ty, mem, emitted_bytes);
+      if (offset > emitted_bytes) {
         if (!first)
           emitf(", ");
         first = false;
-        emitf("[%ld x i8] zeroinitializer", mem->pad);
+        emitf("[%ld x i8] zeroinitializer", offset - emitted_bytes);
+        emitted_bytes = offset;
       }
 
       if (!first)
@@ -2230,42 +2442,42 @@ static void emitd_initializer(Initializer *init) {
         Initializer *child = init->children[mem->idx];
         emitf("%s ", llvm_type(child->ty));
         emitd_initializer(child);
+        emitted_bytes += llvm_member_size(init->ty, mem);
         mem = mem->next;
         continue;
       }
 
       /* Handle bitfields */
-      uint64_t nbits = mem->bit_width;
-      Member *end = mem;
-      while (end->next && end->next->is_bitfield) {
-        end = end->next;
-        nbits += end->bit_width;
-      }
-      const char *bfty = llvm_type_for_size((nbits + 7) / 8, false);
+      Member *end = bitfield_last(mem);
+      uint64_t bf_bytes = llvm_member_size(init->ty, mem);
+      const char *bfty = llvm_type_for_size(bf_bytes, false);
 
       int64_t databits = 0;
 
       for (Member *m = mem;; m = m->next) {
         if (!m->bit_width)
           continue;
-        Initializer *child = init->children[mem->idx];
+        Initializer *child = init->children[m->idx];
 
         /* Evaluate initializer to an unsigned 64-bit value and mask to width.
          * Casting to uint64_t preserves two's-complement low bits for negatives. */
-        uint64_t raw  = (uint64_t)eval2(child->expr, NULL);
-        uint64_t mask = (m->bit_width >= 64) ? ~0ULL : ((1ULL << m->bit_width) - 1);
-        databits |= ((raw & mask) << (m->offset * 8 + m->bit_offset));
+        uint64_t raw  = child->expr ? (uint64_t)eval2(child->expr, NULL) : 0;
+        databits |= ((raw & bitfield_mask(m)) << bitfield_bit_offset(init->ty, m));
         if (m == end)
           break;
       }
       emitf("%s %ld", bfty, databits);
+      emitted_bytes += bf_bytes;
       mem = end->next;
     }
 
-    if (init->ty->trail_pad) {
+    uint64_t trail = (init->ty->size > (int64_t)emitted_bytes)
+                      ? init->ty->size - emitted_bytes
+                      : 0;
+    if (trail > 0) {
       if (!first)
         emitf(", ");
-      emitf("[%ld x i8] zeroinitializer", init->ty->trail_pad);
+      emitf("[%ld x i8] zeroinitializer", trail);
     }
     emitc('}');
   } break;
@@ -2280,6 +2492,18 @@ static void emitd_initializer(Initializer *init) {
   default:
     Node *expr = init->expr;
     lbl_new_expr_init:
+
+    if (!expr) {
+      // Unspecified, zero-initializer for a scalar leaf
+      if (init->ty->kind == TY_PTR)
+        emitf("null");
+      else if (is_flonum(init->ty))
+        emitf("%s", get_float_lit(init->ty->kind, 0.0));
+      else
+        emitf("0");
+      return;
+    }
+
     switch (expr->kind) {
       case ND_NUM: {
         if (is_flonum(expr->ty)) {
@@ -2449,17 +2673,21 @@ static void emit_union_structs_decl() {
     emitc('{');
 
     bool first = true;
+    uint64_t emitted_bytes = 0;
+
     for (Member *mem = ty->members; mem;) {
       if (mem->is_bitfield && mem->bit_width == 0) {
         mem = mem->next;
         continue;
       }
 
-      if (mem->pad) {
+      uint64_t offset = llvm_member_base(ty, mem, emitted_bytes);
+      if (offset > emitted_bytes) {
         if (!first)
           emitc(',');
         first = false;
-        emitf(" [%ld x i8]", mem->pad);
+        emitf(" [%ld x i8]", offset - emitted_bytes);
+        emitted_bytes = offset;
       }
 
       if (!first)
@@ -2468,24 +2696,24 @@ static void emit_union_structs_decl() {
 
       if (!mem->is_bitfield) {
         emitf(" %s", llvm_type(mem->ty));
+        emitted_bytes += llvm_member_size(ty, mem);
         mem = mem->next;
         continue;
       }
 
-      uint64_t bits = mem->bit_width;
-      Member *end = mem;
-      while (end->next && end->next->is_bitfield) {
-        end = end->next;
-        bits += end->bit_width;
-      }
-      emitf(" %s", llvm_type_for_size((bits + 7) / 8, false));
+      Member *end = bitfield_last(mem);
+      uint64_t bf_bytes = llvm_member_size(ty, mem);
+      emitf(" %s", llvm_type_for_size(bf_bytes, false));
+      emitted_bytes += bf_bytes;
       mem = end->next;
     }
 
-    if (ty->trail_pad) {
+    uint64_t trail = (ty->size > (int64_t)emitted_bytes)
+                       ? ty->size - emitted_bytes : 0;
+    if (trail > 0) {
       if (!first)
         emitc(',');
-      emitf(" [%ld x i8]", ty->trail_pad);
+      emitf(" [%ld x i8]", trail);
     }
 
     emitf(" }");
