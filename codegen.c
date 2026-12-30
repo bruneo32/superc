@@ -646,6 +646,7 @@ static LLVM *gen_addr(Node *node) {
   case ND_DEREF:
     return gen_expr(node->lhs);
   case ND_ADDR:
+  case ND_FUNCALL:
     return gen_addr(node->lhs);
   case ND_COMMA:
     gen_expr(node->lhs); // discard value, keep side effects
@@ -2505,6 +2506,7 @@ static void emitd_initializer(Initializer *init) {
     }
 
     switch (expr->kind) {
+      case ND_ADD:
       case ND_NUM: {
         if (is_flonum(expr->ty)) {
           emitf("%s", get_float_lit(expr->ty->kind, eval_double(expr)));
