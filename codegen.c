@@ -816,6 +816,14 @@ static LLVM *gen_cast(Type *from, Type *to, LLVM *ref) {
   if (to->kind == TY_VOID || same_type(from, to))
     return ref;
 
+  /* A function designator is converted to a pointer to that function.
+   * It is not inttoptr/bitcast. */
+  if (from->kind == TY_FUNC && to->kind == TY_PTR &&
+      to->base->kind == TY_FUNC) {
+    ref->ty = to;
+    return ref;
+  }
+
   LLVM *llvm = calloc(1, sizeof(LLVM));
 
   bool from_is_ptr = ty_is_pointer(from);
@@ -1244,7 +1252,7 @@ static LLVM *gen_funcall(Node *fn, ListLLVM *args) {
   llvm->func_ty = fn->func_ty;
   llvm->ty = fn->ty;
   llvm->args = args;
-  llvm->lhs = gen_addr(fn->lhs);
+  llvm->lhs = gen_expr(fn->lhs);
 
   advance_emit(llvm);
   return llvm;
@@ -1285,7 +1293,7 @@ static LLVM *gen_expr(Node *node) {
       if (node->kind == ND_MEMBER && node->member->is_bitfield)
         return gen_bitfield_load(node);
 
-      if (node->ty->kind == TY_ARRAY)
+      if ( node->ty->kind == TY_ARRAY || node->ty->kind == TY_FUNC)
         return gen_addr(node);
 
       if (node->ty->kind == TY_VLA) {
@@ -2124,7 +2132,10 @@ static count_t emit_llvm(LLVM *llvm) {
       (llvm->sret || llvm->ty->kind == TY_VOID) ? "void" : llvm_type(llvm->ty),
       get_symvar(llvm->lhs));
 
-    Type *param = llvm->lhs->var->ty->params;
+    /* The callee may be a function pointer rather than a global function symbol,
+     * so obtain the signature from the call type. */
+    assert(llvm->func_ty && llvm->func_ty->kind == TY_FUNC);
+    Type *param = llvm->func_ty->params;
 
     if (llvm->sret) {
       const char *llvmty_sret = llvm_type(llvm->sret->ty);
