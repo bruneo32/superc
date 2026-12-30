@@ -634,6 +634,24 @@ const char *llvm_type(Type *ty) {
     free(tagname);
     return res;
   }
+  case TY_FUNC: {
+    char *params = "";
+    bool first = true;
+
+    for (Type *param = ty->params; param; param = param->next) {
+      params = format("%s%s%s",
+                      params,
+                      first ? "" : ", ",
+                      llvm_type(param));
+      first = false;
+    }
+
+    if (ty->is_variadic)
+      params = format("%s%s...", params, first ? "" : ", ");
+
+    const char *ret_str = ty->return_ty->kind == TY_VOID ? "void" : llvm_type(ty->return_ty);
+    return format("%s (%s)", ret_str, params);
+  }
   default:
     unreachable();
   }
